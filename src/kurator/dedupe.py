@@ -70,6 +70,175 @@ def _phash_array(photos: list[Photo]) -> np.ndarray:
     return np.array([photo.phash_int for photo in photos], dtype=np.uint64)
 
 
+def _candidate_vectors(
+    candidates: list[Photo], store: Store | None
+) -> tuple[Any | None, Any | None]:
+    """Эмбеддинги кандидатов в их порядке: матрица и маска «есть embed».
+
+    Строки без эмбеддинга остаются нулевыми: косинус с ними 0.0 — ниже
+    любого порога, поэтому для яруса 2 они отсеиваются маской, а ярус 1
+    проверяет наличие эмбеддинга отдельно и ведёт себя как раньше
+    (косинус None → NEAR_STRONG).
+    """
+    if store is None:
+        return None, None
+    _, all_paths, vectors = store.embeddings()
+    if not vectors.shape[0]:
+        return None, None
+    positions = {p: i for i, p in enumerate(all_paths)}
+    unit = np.zeros((len(candidates), vectors.shape[1]), dtype=np.float32)
+    filled = np.zeros(len(candidates), dtype=bool)
+    for ci, photo in enumerate(candidates):
+        pi = positions.get(photo.rel_path)
+        if pi is not None:
+            unit[ci] = vectors[pi]
+            filled[ci] = True
+    unit = unit / np.clip(np.linalg.norm(unit, axis=1, keepdims=True), 1e-9, None)
+    return unit, filled
+
+
+def _pair_gates(
+    candidates: list[Photo],
+    store: Store | None,
+    distance: int,
+    tier2_phash: int,
+    tier2_cosine: float,
+) -> tuple[list[tuple[int, int, int, float | None]], list[tuple[int, int, int, float]]]:
+    """Оба яруса кандидатов за один векторный проход.
+
+    Гейты pHash и косинуса накладываются ВМЕСТЕ, до питоновского цикла:
+    маска расстояний считается по чанкам, косинус — матричным умножением
+    тех же чанков. На живом архиве 12k+ файлов окно pHash ≤ 44 одно
+    пропускает ~73 млн пар; материализовать их списком — 12 ГБ памяти и
+    минуты работы (ROADMAP 0.26). С обоими гейтами остаются десятки
+    тысяч пар, и дальше питоновский цикл дёшев.
+
+    Возвращает (tier1, tier2): tier1 — (i, j, dist, cosine|None),
+    tier2 — (i, j, dist, cosine).
+    """
+    hashes = _phash_array(candidates)
+    md5s = [p.md5 for p in candidates]
+    unit, filled = _candidate_vectors(candidates, store)
+
+    # md5 кодируем числами, чтобы сравнение совпадений тоже было векторным.
+    md5_code = np.zeros(len(candidates), dtype=np.int32)
+    md5_seen = np.zeros(len(candidates), dtype=bool)
+    codes: dict[str, int] = {}
+    for idx, digest in enumerate(md5s):
+        if digest:
+            md5_seen[idx] = True
+            code = codes.setdefault(digest, len(codes) + 1)
+            md5_code[idx] = code
+
+    tier1: list[tuple[int, int, int, float | None]] = []
+    tier2: list[tuple[int, int, int, float]] = []
+    col_idx = np.arange(len(candidates))[None, :]
+    for start in range(0, len(candidates), PAIR_CHUNK):
+        block = hashes[start : start + PAIR_CHUNK]
+        dist = hamming_many(block[:, None], hashes[None, :])
+        # Верхний треугольник без диагонали: каждая пара ровно один раз.
+        lower = np.arange(start, start + block.shape[0])[:, None] >= col_idx
+        near1 = (dist <= distance) & ~lower
+        r1, c1 = np.nonzero(near1)
+        sim = None
+        if unit is not None:
+            sim = unit[start : start + PAIR_CHUNK] @ unit.T
+            # Оба гейта ВМЕСТЕ, до nonzero: иначе пары окна pHash (~73 млн
+            # на 12k-архиве) материализуются int64-массивами — это и был
+            # пик в 12 ГБ (ROADMAP 0.26). После гейта косинуса остаются
+            # десятки тысяч.
+            t2mask = (
+                (dist > distance)
+                & (dist <= tier2_phash)
+                & (sim >= tier2_cosine)
+                & ~lower
+            )
+            r2, c2 = np.nonzero(t2mask)
+            d2 = dist[r2, c2]
+            for ii, jj, dd, cos in zip(
+                (r2 + start).tolist(),
+                c2.tolist(),
+                d2.tolist(),
+                sim[r2, c2].tolist(),
+            ):
+                if not (filled[ii] and filled[jj]):
+                    continue  # косинус пустышки 0.0 сюда не доходит, страхуемся
+                if md5_seen[ii] and md5_seen[jj] and md5_code[ii] == md5_code[jj]:
+                    continue
+                tier2.append((ii, jj, int(dd), float(cos)))
+        # tier1: мал (сотни пар), косинус — прямым индексированием.
+        d1 = dist[r1, c1]
+        for k in range(len(r1)):
+            ii, jj, dd = int(r1[k] + start), int(c1[k]), int(d1[k])
+            if md5_seen[ii] and md5_seen[jj] and md5_code[ii] == md5_code[jj]:
+                continue
+            cosine = (
+                float(sim[r1[k], c1[k]])
+                if (sim is not None and filled[ii] and filled[jj])
+                else None
+            )
+            tier1.append((ii, jj, dd, cosine))
+    return tier1, tier2
+
+
+def tier2_candidates(
+    photos: list[Photo],
+    store: Store,
+    distance: int = NEAR_DUP_PHASH_DISTANCE,
+    tier2_phash: int = NEAR_TIER2_PHASH,
+    tier2_cosine: float = NEAR_TIER2_COSINE,
+) -> list[tuple[str, str, int, float]]:
+    """Пары второго яруса с обоими гейтами, канонический ключ a < b.
+
+    Для фонового прохода верификации: сначала дешёвый векторный отбор,
+    декодирование картинок — только для выживших.
+    """
+    candidates = [p for p in photos if p.phash]
+    _, tier2 = _pair_gates(candidates, store, distance, tier2_phash, tier2_cosine)
+    paths = [p.rel_path for p in candidates]
+    out = []
+    for i, j, d, cosine in tier2:
+        a, b = sorted((paths[i], paths[j]))
+        out.append((a, b, d, cosine))
+    return out
+
+
+def run_verification(
+    store: Store,
+    photos: list[Photo],
+    distance: int = NEAR_DUP_PHASH_DISTANCE,
+    tier2_phash: int = NEAR_TIER2_PHASH,
+    tier2_cosine: float = NEAR_TIER2_COSINE,
+    progress=None,
+    batch_size: int = 500,
+) -> dict:
+    """Фоновый проход: верифицировать пары яруса 2, результат — в кеш.
+
+    Проверка пары — декодирование обоих кадров с диска; на большом
+    архиве это основное время индексации. Кладём результаты в
+    pair_verify пачками, чтобы прогресс был виден и обрыв не терял всё.
+    """
+    from .verify import pair_match
+
+    candidates = tier2_candidates(photos, store, distance, tier2_phash, tier2_cosine)
+    cache = store.verify_load()
+    todo = [c for c in candidates if (c[0], c[1]) not in cache]
+    checked = verified = 0
+    for start in range(0, len(todo), batch_size):
+        batch = todo[start : start + batch_size]
+        results = []
+        for a, b, d, cosine in batch:
+            ok = bool(pair_match(store.root, a, b))
+            results.append((a, b, d, cosine, ok))
+            verified += ok
+        checked += len(batch)
+        store.verify_save(results)
+        store.commit()
+        if progress:
+            progress(f"  проверка пар {checked}/{len(todo)}")
+    return {"candidates": len(candidates), "checked": checked, "verified": verified}
+
+
 def near_groups(
     photos: list[Photo],
     distance: int = NEAR_DUP_PHASH_DISTANCE,
@@ -78,57 +247,29 @@ def near_groups(
     weak_cosine: float = NEAR_DUP_COSINE_WEAK,
     tier2_phash: int = NEAR_TIER2_PHASH,
     tier2_cosine: float = NEAR_TIER2_COSINE,
+    verify: str = "live",
 ) -> list[Group]:
     """Пары near-дублей двумя ярусами (1.13).
 
     Ярус 1 — pHash ≤ distance: квалификация косинусом, как раньше.
-    Ярус 2 — distance < pHash ≤ tier2_phash: кандидаты на верификацию
-    содержимого (verify.py): косинус выше tier2_cosine плюс попиксельное
-    совпадение после выравнивания. Эмбеддинг уверенно говорит «похожи»,
-    но не отличает деформированный снимок от чужой сцены с той же
-    композицией — этим занимается верификатор.
+    Ярус 2 — distance < pHash ≤ tier2_phash и cosine ≥ tier2_cosine:
+    кандидаты на верификацию содержимого (verify.py). Эмбеддинг уверенно
+    говорит «похожи», но не отличает деформированный снимок от чужой
+    сцены с той же композицией — этим занимается верификатор.
+
+    verify="live" — пары без записи в кеш проверяются прямо здесь
+    (консоль: dups/report/apply, evaluate); результат дописывается в кеш.
+    verify="cache" — только готовые результаты из pair_verify; пары без
+    записи пропускаются (веб: их проверяет фоновый проход после
+    индексации, иначе запрос висел бы часами — ROADMAP 0.26).
     """
     candidates = [p for p in photos if p.phash]
     if len(candidates) < 2:
         return []
-    hashes = _phash_array(candidates)
     paths = [p.rel_path for p in candidates]
 
-    # Оба яруса собираются в одном проходе: расстояния считаются один раз,
-    # пик памяти как у прежнего фильтра (ROADMAP 2.6).
-    tier1: list[tuple[int, int, int]] = []
-    tier2: list[tuple[int, int, int]] = []
-    for start in range(0, len(candidates), PAIR_CHUNK):
-        block = hashes[start : start + PAIR_CHUNK]
-        dist = hamming_many(block[:, None], hashes[None, :])
-        rows, cols = np.nonzero(dist <= tier2_phash)
-        for r, c in zip(rows.tolist(), cols.tolist()):
-            i = start + r
-            j = c
-            if i >= j:
-                continue
-            left, right = candidates[i], candidates[j]
-            if left.md5 and left.md5 == right.md5:
-                continue
-            entry = (i, j, int(dist[r, c]))
-            if dist[r, c] <= distance:
-                tier1.append(entry)
-            else:
-                tier2.append(entry)
-
-    vectors = None
-    positions: dict[str, int] = {}
-    if store is not None:
-        _, _, vectors = store.embeddings()
-        if vectors.shape[0]:
-            positions = {path: i for i, path in enumerate(store_paths(store))}
-        else:
-            vectors = None
-
-    def _cosine(a: str, b: str) -> float | None:
-        if vectors is None or a not in positions or b not in positions:
-            return None
-        return float(np.dot(vectors[positions[a]], vectors[positions[b]]))
+    tier1, tier2 = _pair_gates(candidates, store, distance, tier2_phash, tier2_cosine)
+    cache = store.verify_load() if store is not None else {}
 
     groups: list[Group] = []
     used: set[str] = set()
@@ -137,11 +278,10 @@ def near_groups(
         """True, если хотя бы один член ещё не занят жадной покраской."""
         return not (a in used and b in used)
 
-    for i, j, dist in sorted(tier1, key=lambda t: t[2]):
+    for i, j, dist, cosine in sorted(tier1, key=lambda t: t[2]):
         a, b = paths[i], paths[j]
         if not _free(a, b):
             continue
-        cosine = _cosine(a, b)
         if cosine is not None:
             kind = NEAR_STRONG if cosine >= strong_cosine else NEAR_WEAK
             if kind == NEAR_WEAK and cosine < weak_cosine:
@@ -157,34 +297,39 @@ def near_groups(
             )
         )
 
-    # Ярус 2: сначала косинус (дешево, без чтения картинок), потом
-    # верификация содержимого. Без store корня нет — пропускаем ярус.
-    tier2_scored: list[tuple[float, int, int, int]] = []
-    for i, j, dist in tier2:
-        a, b = paths[i], paths[j]
-        cosine = _cosine(a, b)
-        if cosine is None or cosine < tier2_cosine:
-            continue
-        tier2_scored.append((cosine, i, j, dist))
-
-    if tier2_scored and store is not None:
+    # Ярус 2: косинус уже наложен гейтами, осталась верификация
+    # содержимого. Без store корня нет — пропускаем ярус.
+    if tier2 and store is not None:
         from .verify import pair_match
 
-        root = store.root
-        for cosine, i, j, dist in sorted(tier2_scored, reverse=True):
-            a, b = paths[i], paths[j]
+        fresh: list[tuple[str, str, int, float, bool]] = []
+        scored = sorted(tier2, key=lambda t: -t[3])
+        for i, j, dist, cosine in scored:
+            a, b = sorted((paths[i], paths[j]))
             if not _free(a, b):
                 continue
-            if not pair_match(root, a, b):
-                continue
+            hit = cache.get((a, b))
+            if verify == "cache":
+                if hit is None or not hit[2]:
+                    continue
+            else:
+                if hit is not None:
+                    ok = hit[2]
+                else:
+                    ok = bool(pair_match(store.root, a, b))
+                    fresh.append((a, b, dist, cosine, ok))
+                if not ok:
+                    continue
             used.update([a, b])
             groups.append(
                 Group(
                     kind=NEAR_STRONG,
-                    members=sorted([a, b]),
+                    members=[a, b],
                     detail={"phash_distance": dist, "cosine": cosine, "verified": True},
                 )
             )
+        if fresh:
+            store.verify_save(fresh)
     return groups
 
 
@@ -449,6 +594,7 @@ def analyze(
     phash_distance: int = NEAR_DUP_PHASH_DISTANCE,
     strong_cosine: float = NEAR_DUP_COSINE_STRONG,
     include_burst: bool = True,
+    verify: str = "live",
 ) -> tuple[list[Group], set[str]]:
     """Полный разбор фотографий. Единая точка входа для всех команд."""
     groups = exact_groups(photos) + near_groups(
@@ -457,6 +603,7 @@ def analyze(
         store,
         strong_cosine=strong_cosine,
         weak_cosine=max(0.0, strong_cosine - 0.15),
+        verify=verify,
     )
     protected = burst_members(photos)
     kept: list[Group] = []

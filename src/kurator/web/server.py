@@ -356,6 +356,9 @@ def _groups_for(state: State, phash: int, cosine: float):
         phash_distance=phash,
         strong_cosine=cosine,
         include_burst=True,
+        # В запросе картинки не декодируем: верификация пар — фоновый
+        # проход после индексации, здесь только готовый кеш (0.26).
+        verify="cache",
     )
     for group in groups:
         group.detail["sig"] = group_signature(group.kind, group.members)
@@ -406,7 +409,19 @@ def _start_index(state: State, rehash: bool) -> dict:
                 rehash=rehash,
                 progress=lambda message: job.update({"progress": message.strip()}),
             )
-            job["stats"] = stats
+            # Верификация пар второго яруса: декодирование кадров с
+            # диска, на большом архиве — часы. Внутри запроса находок
+            # это сделать нельзя (0.26), поэтому проход здесь, фоном,
+            # а запрос читает готовый кеш.
+            job.update({"progress": "проверка пар…"})
+            from ..dedupe import run_verification
+
+            verify_stats = run_verification(
+                state.store,
+                state.store.photos(),
+                progress=lambda message: job.update({"progress": message.strip()}),
+            )
+            job["stats"] = {**stats, "verify": verify_stats}
             job["status"] = "done"
         except Exception as exc:
             job["error"] = f"{type(exc).__name__}: {exc}"
