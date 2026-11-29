@@ -19,6 +19,13 @@ SCHEMA = """
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=NORMAL;
 PRAGMA busy_timeout=15000;
+-- 64 МБ страничного кеша. По умолчанию SQLite выделяет всего 2 МБ, и
+-- любая сортировка результата больше кеша (например, полный обход
+-- photos с эмбеддингами, ~37 МБ на 12k файлов) сбрасывается во
+-- временные файлы. На живом архиве вкладки дёргали такие запросы
+-- десятки раз за сессию, и macOS останавливала процесс по лимиту
+-- дисковых записей (2 ГБ/сутки): см. ROADMAP 0.26.
+PRAGMA cache_size=-65536;
 
 CREATE TABLE IF NOT EXISTS photos (
     id           INTEGER PRIMARY KEY,
@@ -68,6 +75,23 @@ CREATE TABLE IF NOT EXISTS runs (
     root     TEXT NOT NULL,
     kind     TEXT NOT NULL,
     manifest TEXT NOT NULL
+);
+
+-- Результат верификации пар второго яруса near. Проверка пары —
+-- декодирование обоих кадров с диска, и на большом архиве это часы;
+-- поэтому результат хранится здесь, а находится не в запросе, а фоновым
+-- проходом после индексации. Пороги к паре НЕ применяются при записи:
+-- хранятся расстояние и косинус, а гейты накладываются при чтении —
+-- тогда смена тюнинга не требует нового прохода, пока новые гейты
+-- не шире старых. Ключ (a, b) канонический: a < b.
+CREATE TABLE IF NOT EXISTS pair_verify (
+    a              TEXT NOT NULL,
+    b              TEXT NOT NULL,
+    phash_distance INTEGER NOT NULL,
+    cosine         REAL NOT NULL,
+    verified       INTEGER NOT NULL,
+    checked_at     REAL NOT NULL,
+    PRIMARY KEY (a, b)
 );
 """
 
@@ -352,8 +376,19 @@ class Store:
         with self.lock:
             return self.conn.execute(sql, params).fetchall()
 
-    def iter_rows(self, only_embedded: bool = False):
-        sql = "SELECT * FROM photos"
+    def iter_rows(self, only_embedded: bool = False, need_embed: bool = False):
+        """Полный обход photos в стабильном порядке.
+
+        Колонки перечислены явно: `SELECT *` тащил embed (сотни байт на
+        файл, на 12k-архиве ~37 МБ на запрос), и сортировка ORDER BY
+        обязана была сбрасываться во временные файлы SQLite (ROADMAP 0.26).
+        embed возвращается только когда запрошен: backfill_embeddings
+        фильтрует по нему незаполненные строки.
+        """
+        columns = ", ".join(PHOTO_FIELDS) + ", embed_model"
+        if need_embed:
+            columns += ", embed"
+        sql = f"SELECT {columns} FROM photos"
         if only_embedded:
             sql += " WHERE embed IS NOT NULL"
         sql += " ORDER BY COALESCE(taken_at, ''), rel_path"
@@ -400,6 +435,29 @@ class Store:
         if not vectors:
             return ids, paths, np.zeros((0, 1), dtype=np.float32)
         return ids, paths, np.vstack(vectors)
+
+    def verify_load(self) -> dict[tuple[str, str], tuple[int, float, bool]]:
+        """Кеш верификации пар: (a, b) -> (phash_distance, cosine, verified)."""
+        with self.lock:
+            rows = self.conn.execute(
+                "SELECT a, b, phash_distance, cosine, verified FROM pair_verify"
+            ).fetchall()
+        return {
+            (r["a"], r["b"]): (int(r["phash_distance"]), float(r["cosine"]), bool(r["verified"]))
+            for r in rows
+        }
+
+    def verify_save(self, rows) -> None:
+        """Записать результаты проверки пар. Ключ канонический: a < b."""
+        with self.lock:
+            self.conn.executemany(
+                "INSERT OR REPLACE INTO pair_verify"
+                "(a, b, phash_distance, cosine, verified, checked_at) VALUES(?,?,?,?,?,?)",
+                [
+                    (a, b, int(d), float(c), 1 if ok else 0, time.time())
+                    for a, b, d, c, ok in rows
+                ],
+            )
 
     def record_decision(self, signature: str, members: list[str], action: str) -> int:
         with self.lock:

@@ -171,7 +171,11 @@ def backfill_embeddings(
     progress: Callable[[str], None] | None = None,
 ) -> int:
     root = root.resolve()
-    rows = [r for r in store.iter_rows() if r["embed"] is None and not r["is_video"]]
+    rows = [
+        r
+        for r in store.iter_rows(need_embed=True)
+        if r["embed"] is None and not r["is_video"]
+    ]
     if not rows:
         return 0
     paths = [root / unflatten(r["rel_path"]) for r in rows]
