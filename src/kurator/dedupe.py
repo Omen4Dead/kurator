@@ -249,7 +249,7 @@ def near_groups(
     tier2_cosine: float = NEAR_TIER2_COSINE,
     verify: str = "live",
 ) -> list[Group]:
-    """Пары near-дублей двумя ярусами (1.13).
+    """Группы near-дублей из пар двух ярусов (1.13).
 
     Ярус 1 — pHash ≤ distance: квалификация косинусом, как раньше.
     Ярус 2 — distance < pHash ≤ tier2_phash и cosine ≥ tier2_cosine:
@@ -257,13 +257,29 @@ def near_groups(
     говорит «похожи», но не отличает деформированный снимок от чужой
     сцены с той же композицией — этим занимается верификатор.
 
+    Пары, прошедшие отбор, складываются в группы двумя фазами. Плотные
+    кластеры — клики: жадно от сильных рёбер, новый член принимается,
+    только если похож на всех уже в группе. Так серия почти одинаковых
+    кадров A~B, B~C с похожим C на A рисуется одной группой {A, B, C},
+    а не двумя пересекающимися парами (скриншот 02.12.2026, ROADMAP
+    0.27), и при этом одна пара-ловушка не склеивает две сцены в blob
+    — чистая транзитивность давала группу из 25 файлов и 216 ложных
+    пар на эталоне. Рёбра вне клик остаются парами со старой жадной
+    покраской: без третьей стороны треугольника один файл может
+    показаться в двух группах — его соседи между собой не похожи, и
+    это честнее насильного слияния.
+
     verify="live" — пары без записи в кеш проверяются прямо здесь
     (консоль: dups/report/apply, evaluate); результат дописывается в кеш.
     verify="cache" — только готовые результаты из pair_verify; пары без
     записи пропускаются (веб: их проверяет фоновый проход после
     индексации, иначе запрос висел бы часами — ROADMAP 0.26).
     """
-    candidates = [p for p in photos if p.phash]
+    # Burst-кадры в near-разборе не участвуют: analyze и так вычищает
+    # их из групп, но без досрочного исключения фаза клик сковывает
+    # серийные кадры с чужими файлами, и после вычистки остаются
+    # склеенные между собой чужие группы.
+    candidates = [p for p in photos if p.phash and p.rel_path not in burst_members(photos)]
     if len(candidates) < 2:
         return []
     paths = [p.rel_path for p in candidates]
@@ -271,31 +287,27 @@ def near_groups(
     tier1, tier2 = _pair_gates(candidates, store, distance, tier2_phash, tier2_cosine)
     cache = store.verify_load() if store is not None else {}
 
-    groups: list[Group] = []
-    used: set[str] = set()
-
-    def _free(a: str, b: str) -> bool:
-        """True, если хотя бы один член ещё не занят жадной покраской."""
-        return not (a in used and b in used)
+    # (a, b, dist, cosine, strong, verified) — strong: пара вносит в
+    # группу квалификацию «вероятный дубль»; weak-пары — нет. Списки
+    # держим в прежнем порядке обхода: ярус 1 по расстоянию, ярус 2
+    # по убыванию косинуса — фаза 2 повторяет старую покраску шаг в шаг.
+    accepted1: list[tuple[str, str, int, float | None, bool, bool]] = []
+    accepted2: list[tuple[str, str, int, float | None, bool, bool]] = []
 
     for i, j, dist, cosine in sorted(tier1, key=lambda t: t[2]):
         a, b = paths[i], paths[j]
-        if not _free(a, b):
-            continue
         if cosine is not None:
-            kind = NEAR_STRONG if cosine >= strong_cosine else NEAR_WEAK
-            if kind == NEAR_WEAK and cosine < weak_cosine:
+            strong = cosine >= strong_cosine
+            if not strong and cosine < weak_cosine:
                 continue
         else:
-            kind = NEAR_STRONG
-        used.update([a, b])
-        groups.append(
-            Group(
-                kind=kind,
-                members=sorted([a, b]),
-                detail={"phash_distance": dist, "cosine": cosine},
-            )
-        )
+            strong = True
+        # Верификация яруса 2 не обязательна для пары яруса 1, но если
+        # фоновый проход уже проверял эту пару (при дефолтном пороге
+        # она была ярусом 2), отметим её — иначе клики из таких пар
+        # не соберутся при поднятом пороге «Похожесть кадра» (0.27).
+        hit = cache.get(tuple(sorted((a, b))))
+        accepted1.append((a, b, dist, cosine, strong, bool(hit and hit[2])))
 
     # Ярус 2: косинус уже наложен гейтами, осталась верификация
     # содержимого. Без store корня нет — пропускаем ярус.
@@ -306,8 +318,6 @@ def near_groups(
         scored = sorted(tier2, key=lambda t: -t[3])
         for i, j, dist, cosine in scored:
             a, b = sorted((paths[i], paths[j]))
-            if not _free(a, b):
-                continue
             hit = cache.get((a, b))
             if verify == "cache":
                 if hit is None or not hit[2]:
@@ -320,16 +330,122 @@ def near_groups(
                     fresh.append((a, b, dist, cosine, ok))
                 if not ok:
                     continue
-            used.update([a, b])
-            groups.append(
-                Group(
-                    kind=NEAR_STRONG,
-                    members=[a, b],
-                    detail={"phash_distance": dist, "cosine": cosine, "verified": True},
-                )
-            )
+            accepted2.append((a, b, dist, cosine, True, True))
         if fresh:
             store.verify_save(fresh)
+
+    accepted = accepted1 + accepted2
+
+    # Граф принятых пар. Две фазы:
+    # 1. Плотные кластеры — клики: новый член принимается, только если
+    #    похож на всех уже в группе. Цепочка A~B, B~C с похожим C на A
+    #    рисуется одной группой {A, B, C}, а не двумя пересекающимися
+    #    парами (скриншот 02.12.2026, ROADMAP 0.27). Полная связность
+    #    не даёт одной паре-ловушке склеить две сцены в blob — чистая
+    #    транзитивность давала группу из 25 файлов и 216 ложных пар
+    #    на эталоне.
+    # 2. Остальные рёбра — пары со старой жадной покраской: без третьей
+    #    стороны треугольника группа не оправдана, и один файл может
+    #    показаться в двух группах — его соседи между собой не похожи,
+    #    это честнее, чем насильное слияние. Заодно поведение на
+    #    несвязных данных остаётся прежним, эталон не дёргается.
+    adj: dict[str, set[str]] = {}
+    edge_of: dict[tuple[str, str], tuple[str, str, int, float | None, bool, bool]] = {}
+    for a, b, dist, cosine, strong, verified in accepted:
+        key = tuple(sorted((a, b)))
+        edge_of[key] = (a, b, dist, cosine, strong, verified)
+        adj.setdefault(a, set()).add(b)
+        adj.setdefault(b, set()).add(a)
+
+    def pair_key(t: tuple[str, str, int, float | None, bool, bool]):
+        a, b, dist, cosine, strong, verified = t
+        return (
+            not strong,
+            dist,
+            -(cosine if cosine is not None else -1.0),
+            a,
+            b,
+        )
+
+    def build_group(members: set[str]) -> Group:
+        internal = [
+            edge_of[tuple(sorted((m1, m2)))]
+            for m1 in members
+            for m2 in members
+            if m1 < m2 and tuple(sorted((m1, m2))) in edge_of
+        ]
+        best = min(internal, key=pair_key)
+        _, _, dist, cosine, _, verified = best
+        detail: dict = {"phash_distance": dist, "cosine": cosine}
+        if verified:
+            detail["verified"] = True
+        return Group(
+            kind=NEAR_STRONG if any(e[4] for e in internal) else NEAR_WEAK,
+            members=sorted(members),
+            detail=detail,
+        )
+
+    edges_sorted = sorted(edge_of.values(), key=pair_key)
+
+    # Фаза 1: клики. Кандидат, похожий на всех членов финальной группы,
+    # обязан быть похожим на a и b семени — одного прохода по соседям
+    # достаточно, добавление членов условие не ослабляет. Слияние в
+    # группу — заявка сильнее, чем одиночная пара: просит выбрать
+    # единственного оставляемого, поэтому у клики должен быть хотя бы
+    # один верифицированный контентом член (см. 0.24: unverified-пары
+    # яруса 1 с pHash 0 между чужими сценами — главный источник FP).
+    cliques: list[set[str]] = []
+    in_clique: set[str] = set()
+    for a, b, *_ in edges_sorted:
+        if a in in_clique or b in in_clique:
+            continue
+        members = {a, b}
+        for v in sorted(adj.get(a, set()) | adj.get(b, set())):
+            if v in in_clique or v in members:
+                continue
+            if all(tuple(sorted((v, m))) in edge_of for m in members):
+                members.add(v)
+        verified = any(
+            edge_of[tuple(sorted((m1, m2)))][5]
+            for m1 in members
+            for m2 in members
+            if m1 < m2 and tuple(sorted((m1, m2))) in edge_of
+        )
+        if len(members) > 2 and verified:
+            cliques.append(members)
+            in_clique |= members
+
+    groups: list[Group] = [build_group(members) for members in cliques]
+
+    # Фаза 2: рёбра вне клик — пары со старой покраской, обход шаг в
+    # шаг как раньше: ярус 1 по расстоянию, ярус 2 по убыванию
+    # косинуса; пропуск только если оба конца заняты. Ребро внутри
+    # клики уже репортнуто как часть группы; рёбра между разными
+    # кликами и к кликам наружу рисуются как раньше — один файл может
+    # оказаться в паре и в клике одновременно, это те же пересечения,
+    # что были до 0.27.
+    used: set[str] = set()
+
+    def _emit_pairs(edges: list[tuple[str, str, int, float | None, bool, bool]]):
+        for a, b, dist, cosine, strong, verified in edges:
+            if any(a in c and b in c for c in cliques):
+                continue
+            if a in used and b in used:
+                continue
+            used.update([a, b])
+            detail: dict = {"phash_distance": dist, "cosine": cosine}
+            if verified:
+                detail["verified"] = True
+            groups.append(
+                Group(
+                    kind=NEAR_STRONG if strong else NEAR_WEAK,
+                    members=sorted([a, b]),
+                    detail=detail,
+                )
+            )
+
+    _emit_pairs(accepted1)
+    _emit_pairs(accepted2)
     return groups
 
 

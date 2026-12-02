@@ -124,3 +124,100 @@ def test_run_verification_checks_only_missing_pairs(tmp_path):
 
     # Кеш тёплый — второй проход ничего не проверяет.
     assert run_verification(store, photos)["checked"] == 0
+
+
+def _tri_store(tmp_path):
+    """Тройка взаимно похожих файлов: ab, ac — ярус 1, bc — ярус 2.
+
+    Вектора на единичной окружности с шагом 12°: косинусы 0.978 (ab, bc)
+    и 0.914 (ac) — все выше гейтов. pHash: a — все единицы, b отличается
+    в 2 битах, c — в 3, так что d(b, c) = 5 (ярус 2 при distance=4).
+    """
+    import math
+
+    root = tmp_path / "album"
+    root.mkdir()
+    store = Store.open(root)
+    a = 0xFFFFFFFFFFFFFFFF
+    b = a ^ 0b00011
+    c = a ^ 0b11100
+
+    def vec(angle_deg: float) -> list[float]:
+        v = [0.0] * 768
+        v[0] = math.cos(math.radians(angle_deg))
+        v[1] = math.sin(math.radians(angle_deg))
+        return v
+
+    photos = [
+        _photo("a.jpg", _hash(a), vec(-12)),
+        _photo("b.jpg", _hash(b), vec(0)),
+        _photo("c.jpg", _hash(c), vec(12)),
+    ]
+    for p in photos:
+        store.upsert(p)
+    store.commit()
+    return root, store, photos
+
+
+def test_near_groups_merges_verified_triangle_into_one_group(tmp_path):
+    """Тройка взаимно похожих кадров — одна группа, а не пересекающиеся
+    пары со скриншота 02.12.2026 (ROADMAP 0.27)."""
+    _, store, photos = _tri_store(tmp_path)
+    store.verify_save([("b.jpg", "c.jpg", 5, 0.978, True)])
+    store.commit()
+
+    groups = near_groups(photos, distance=4, store=store, verify="cache")
+
+    assert len(groups) == 1
+    assert groups[0].members == ["a.jpg", "b.jpg", "c.jpg"]
+    assert groups[0].kind == NEAR_STRONG
+
+
+def test_near_groups_triangle_without_verification_stays_pairs(tmp_path):
+    """Без верифицированного ребра клика не собирается: слияние в группу
+    — заявка сильнее пары, непроверенных троек недостаточно."""
+    _, store, photos = _tri_store(tmp_path)
+    store.verify_save([("b.jpg", "c.jpg", 5, 0.978, False)])
+    store.commit()
+
+    groups = near_groups(photos, distance=4, store=store, verify="cache")
+
+    assert sorted(tuple(g.members) for g in groups) == [
+        ("a.jpg", "b.jpg"),
+        ("a.jpg", "c.jpg"),
+    ]
+
+
+def test_near_groups_tier1_triangle_merges_with_cached_verification(tmp_path):
+    """Пары яруса 1 подхватывают готовую верификацию из кеша: при
+    поднятом пороге «Похожесть кадра» тройка иначе не собралась бы —
+    фоновый проход считает такую пару ярусом 2 при дефолтном пороге."""
+    import math
+
+    root = tmp_path / "album"
+    root.mkdir()
+    store = Store.open(root)
+    a = 0xFFFFFFFFFFFFFFFF
+    b = a ^ 0b00011  # d = 2
+    c = a ^ 0b01100  # d = 2; d(b, c) = 4 — всё ещё ярус 1 при distance=4
+
+    def vec(angle_deg: float) -> list[float]:
+        v = [0.0] * 768
+        v[0] = math.cos(math.radians(angle_deg))
+        v[1] = math.sin(math.radians(angle_deg))
+        return v
+
+    photos = [
+        _photo("a.jpg", _hash(a), vec(-12)),
+        _photo("b.jpg", _hash(b), vec(0)),
+        _photo("c.jpg", _hash(c), vec(12)),
+    ]
+    for p in photos:
+        store.upsert(p)
+    store.verify_save([("a.jpg", "b.jpg", 2, 0.978, True)])
+    store.commit()
+
+    groups = near_groups(photos, distance=4, store=store, verify="cache")
+
+    assert len(groups) == 1
+    assert groups[0].members == ["a.jpg", "b.jpg", "c.jpg"]
