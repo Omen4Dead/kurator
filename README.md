@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/Omen4Dead/kurator/releases/latest">
-    <img src="https://img.shields.io/badge/скачать-kurator--0.6.3-E8590C?style=for-the-badge" alt="Скачать kurator 0.6.3">
+    <img src="https://img.shields.io/badge/скачать-kurator--0.7.3-E8590C?style=for-the-badge" alt="Скачать kurator 0.7.3">
   </a>
 </p>
 
