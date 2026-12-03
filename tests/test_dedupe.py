@@ -205,6 +205,40 @@ def test_near_groups_keep_different_bytes_with_same_hash():
     assert len(near_groups(photos, distance=2, store=None)) == 1
 
 
+def test_near_groups_chain_without_verified_edge_stays_pairs():
+    """Цепочка A~B, B~C без третьей стороны треугольника не сливается.
+
+    Слияние в группу требует взаимной похожести (клики, ROADMAP 0.27);
+    здесь C похож на B, но не на A — пары остаются пересекающимися,
+    как до фикса. pHash: d(a,b)=1, d(b,c)=2, d(a,c)=3 — при distance=2
+    ребро a~c не существует.
+    """
+    photos = [
+        photo("a.jpg", md5="a", phash="0000000000000000"),
+        photo("b.jpg", md5="b", phash="0000000000000001"),
+        photo("c.jpg", md5="c", phash="0000000000000003"),
+    ]
+    groups = near_groups(photos, distance=2, store=None)
+    assert sorted(tuple(g.members) for g in groups) == [
+        ("a.jpg", "b.jpg"),
+        ("b.jpg", "c.jpg"),
+    ]
+
+
+def test_near_groups_disjoint_pairs_stay_separate():
+    photos = [
+        photo("a.jpg", md5="a", phash="0000000000000000"),
+        photo("b.jpg", md5="b", phash="0000000000000001"),
+        photo("c.jpg", md5="c", phash="00000000000000f8"),
+        photo("d.jpg", md5="d", phash="00000000000000f9"),
+    ]
+    groups = near_groups(photos, distance=2, store=None)
+    assert sorted(tuple(g.members) for g in groups) == [
+        ("a.jpg", "b.jpg"),
+        ("c.jpg", "d.jpg"),
+    ]
+
+
 def test_analyze_protects_burst_members():
     photos = [
         photo("A.jpg", md5="a", phash="0000000000000001", taken="2024-01-01T10:00:00"),
