@@ -1,4 +1,5 @@
 import datetime as dt
+from unittest.mock import patch
 
 from kurator.db import Photo
 from kurator.dedupe import (
@@ -203,6 +204,17 @@ def test_near_groups_keep_different_bytes_with_same_hash():
         photo("b.jpg", md5="two", phash="0000000000000003"),
     ]
     assert len(near_groups(photos, distance=2, store=None)) == 1
+
+
+def test_near_groups_computes_burst_members_once():
+    photos = [
+        photo(f"{i}.jpg", md5=str(i), phash=f"{i:016x}")
+        for i in range(4)
+    ]
+    with patch("kurator.dedupe.burst_members", return_value=set()) as protected:
+        near_groups(photos, distance=2, store=None)
+
+    assert protected.call_count == 1
 
 
 def test_near_groups_chain_without_verified_edge_stays_pairs():

@@ -279,7 +279,8 @@ def near_groups(
     # их из групп, но без досрочного исключения фаза клик сковывает
     # серийные кадры с чужими файлами, и после вычистки остаются
     # склеенные между собой чужие группы.
-    candidates = [p for p in photos if p.phash and p.rel_path not in burst_members(photos)]
+    protected = burst_members(photos)
+    candidates = [p for p in photos if p.phash and p.rel_path not in protected]
     if len(candidates) < 2:
         return []
     paths = [p.rel_path for p in candidates]

@@ -89,6 +89,21 @@ def test_bundle_is_verified_by_running_it():
     assert "verify_bundle.py" in workflow, "сборка в CI не проверяет бандл"
 
 
+def test_release_version_is_consistent():
+    import tomllib
+
+    import kurator
+
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    version = pyproject["project"]["version"]
+    build = BUILD_MAC.read_text(encoding="utf-8")
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+
+    assert kurator.__version__ == version
+    assert build.count(f"<string>{version}</string>") == 2
+    assert f"kurator--{version}-" in readme
+
+
 def test_runtime_stays_without_web_frameworks():
     """Правило «число зависимостей не ограничено, смысл — да» с границами.
 
